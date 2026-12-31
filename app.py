@@ -1,63 +1,70 @@
-"""Text-to-MP3 Generator powered by Streamlit and Groq Orpheus TTS.
-
-Features:
-- Input text via direct paste or .txt / .md file upload.
-- Synthesize natural speech using Groq's Orpheus TTS models
-  (`canopylabs/orpheus-v1-english` and `canopylabs/orpheus-arabic-saudi`),
-  automatically chunking text to stay within Groq's 200-character-per-request
-  limit and concatenating the resulting WAV audio segments.
-- Optionally convert the combined audio to MP3 if `ffmpeg` / `pydub` is
-  available, OR download as WAV directly.
-- Includes a lightweight gTTS fallback mode to generate direct MP3 files
-  without character limits or ffmpeg.
-"""
-
 from __future__ import annotations
 
 import io
 import os
 import re
 import shutil
-import subprocess
-import tempfile
-import wave
-from typing import List
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Callable, Iterable
 
 import streamlit as st
+from gtts import gTTS
 from groq import Groq
+from pydub import AudioSegment
 
 # ---------------------------------------------------------------------------
-# Configuration & Constants
+# Constants & Model Catalog
 # ---------------------------------------------------------------------------
 
-GROQ_TTS_MODELS = {
-    "English (canopylabs/orpheus-v1-english)": {
-        "model_id": "canopylabs/orpheus-v1-english",
-        "voices": ["troy", "austin", "daniel", "autumn", "diana", "hannah"],
-        "default_voice": "troy",
-    },
-    "Arabic Saudi (canopylabs/orpheus-arabic-saudi)": {
-        "model_id": "canopylabs/orpheus-arabic-saudi",
-        "voices": ["abdullah", "fahad", "sultan", "lulwa", "noura", "aisha"],
-        "default_voice": "abdullah",
-    },
+SUPPORTED_UPLOAD_TYPES = ["txt", "md", "vtt", "srt"]
+
+MODEL_VOICES: dict[str, list[str]] = {
+    "canopylabs/orpheus-v1-english": [
+        "troy",
+        "diana",
+        "hannah",
+        "autumn",
+        "austin",
+        "daniel",
+    ],
+    "canopylabs/orpheus-arabic-saudi": [
+        "fahad",
+        "sultan",
+        "lulwa",
+        "noura",
+        "aisha",
+        "abdullah",
+    ],
 }
 
-MAX_GROQ_CHARS = 190  # Stay safely under Groq Orpheus's 200-character request limit
+DEFAULT_MODEL = "canopylabs/orpheus-v1-english"
+DEFAULT_CHUNK_LIMIT = 200  # Conservative default matching Orpheus per-request guidance
+
+
+@dataclass(frozen=True)
+class SynthesisResult:
+    """Container for generated audio output and metadata."""
+
+    mp3_bytes: bytes
+    chunks_processed: int
+    provider_used: str
+    filename: str
 
 
 # ---------------------------------------------------------------------------
-# API Key & Client Utilities
+# Configuration & Auth Helpers
 # ---------------------------------------------------------------------------
 
 
 def get_groq_api_key() -> str | None:
-    """Retrieve GROQ_API_KEY from st.secrets with os.getenv fallback."""
+    """Retrieve GROQ_API_KEY from st.secrets first, falling back to os.getenv."""
     try:
         secret_key = st.secrets.get("GROQ_API_KEY")
-        if secret_key and str(secret_key).strip():
-            return str(secret_key).strip()
+        if isinstance(secret_key, str) and secret_key.strip():
+            return secret_key.strip()
     except Exception:
+        # st.secrets can raise if no secrets.toml exists locally.
         pass
 
     env_key = os.getenv("GROQ_API_KEY")
@@ -66,327 +73,442 @@ def get_groq_api_key() -> str | None:
     return None
 
 
-def get_groq_client() -> Groq | None:
-    """Initialize and return a Groq client if an API key is configured."""
-    api_key = get_groq_api_key()
-    if not api_key:
-        st.error(
-            "**Missing `GROQ_API_KEY`.** "
-            "Add it to `.streamlit/secrets.toml` as `GROQ_API_KEY = "gsk_..."` "
-            "or set the `GROQ_API_KEY` environment variable."
-        )
-        return None
-    return Groq(api_key=api_key)
+def ffmpeg_available() -> bool:
+    """Check whether ffmpeg is available on PATH for pydub MP3 encoding/stitching."""
+    return shutil.which("ffmpeg") is not None
 
 
 # ---------------------------------------------------------------------------
-# Text Chunking & Audio Helpers
+# Transcript Cleaning & Chunking
 # ---------------------------------------------------------------------------
 
 
-def split_text_for_groq(text: str, max_chars: int = MAX_GROQ_CHARS) -> List[str]:
-    """Split text into chunks <= max_chars along sentence or word boundaries."""
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    if not cleaned:
-        return []
-    if len(cleaned) <= max_chars:
-        return [cleaned]
+def clean_subtitle_text(raw_text: str) -> str:
+    """Strip WebVTT/SRT headers, timestamps, cue settings, and formatting tags."""
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
 
-    chunks: List[str] = []
-    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
-    current = ""
+    # Remove WEBVTT header block and NOTE/STYLE metadata blocks
+    text = re.sub(r"^WEBVTT[^\n]*\n(?:[^\n]+\n)*?\n", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(?:NOTE|STYLE|REGION)\b[^\n]*\n(?:[^\n]+\n)*?(?=\n|$)", "", text, flags=re.MULTILINE)
 
-    for sentence in sentences:
-        if not sentence:
+    cleaned_lines: list[str] = []
+    timestamp_re = re.compile(
+        r"^\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}.*$"
+    )
+    cue_index_re = re.compile(r"^\s*\d+\s*$")
+    cue_id_re = re.compile(r"^\s*[\w-]+\s*$")
+
+    lines = text.split("\n")
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            cleaned_lines.append("")
             continue
-        if len(sentence) <= max_chars:
-            if len(current) + len(sentence) + (1 if current else 0) <= max_chars:
-                current = f"{current} {sentence}".strip()
-            else:
-                if current:
-                    chunks.append(current)
-                current = sentence
-        else:
-            # Flush current chunk first
-            if current:
-                chunks.append(current)
-                current = ""
-            # Split long sentence by words
-            words = sentence.split(" ")
-            for word in words:
-                if len(word) > max_chars:
-                    # Hard-split single oversized token
-                    for i in range(0, len(word), max_chars):
-                        chunks.append(word[i : i + max_chars])
-                elif len(current) + len(word) + (1 if current else 0) <= max_chars:
-                    current = f"{current} {word}".strip()
-                else:
-                    if current:
-                        chunks.append(current)
-                    current = word
+        if timestamp_re.match(stripped):
+            continue
+        if cue_index_re.match(stripped):
+            continue
+        # Drop standalone cue identifiers immediately preceding a timestamp line
+        if idx + 1 < len(lines) and timestamp_re.match(lines[idx + 1].strip()) and cue_id_re.match(stripped):
+            continue
 
+        # Strip inline VTT/SRT tags like <c>, </c>, <00:01:02.000>, <b>, <i>
+        line = re.sub(r"<[^>]+>", "", stripped)
+        # Strip WebVTT voice spans like "- Speaker:" only if desired; keep readable text
+        line = re.sub(r"\{[^}]+\}", "", line).strip()
+        if line:
+            cleaned_lines.append(line)
+
+    normalized = "\n".join(cleaned_lines)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
+def load_transcript_from_upload(file_name: str, raw_bytes: bytes) -> str:
+    """Decode and normalize uploaded .txt, .md, .vtt, or .srt content."""
+    ext = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
+    if ext not in SUPPORTED_UPLOAD_TYPES:
+        raise ValueError(
+            f"Unsupported file format '.{ext}'. Allowed formats: {', '.join(SUPPORTED_UPLOAD_TYPES)}."
+        )
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = raw_bytes.decode("latin-1")
+
+    if ext in {"vtt", "srt"}:
+        return clean_subtitle_text(decoded)
+    return decoded.strip()
+
+
+def chunk_transcript(text: str, max_chars: int = DEFAULT_CHUNK_LIMIT) -> list[str]:
+    """Split text at sentence or newline boundaries while staying under max_chars."""
+    normalized = re.sub(r"[ \t]+", " ", text.strip())
+    if not normalized:
+        return []
+    if max_chars < 20:
+        raise ValueError("Chunk character limit must be at least 20 characters.")
+
+    # Split into paragraphs/lines first, then sentences
+    segments: list[str] = []
+    for paragraph in normalized.split("\n"):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        sentences = re.split(r"(?<=[.!?।])\s+", paragraph)
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if len(sentence) <= max_chars:
+                segments.append(sentence)
+            else:
+                # Hard-wrap overly long clauses at word boundaries
+                words = sentence.split(" ")
+                buf = ""
+                for word in words:
+                    candidate = f"{buf} {word}".strip()
+                    if len(candidate) <= max_chars:
+                        buf = candidate
+                    else:
+                        if buf:
+                            segments.append(buf)
+                        buf = word[:max_chars]
+                if buf:
+                    segments.append(buf)
+
+    chunks: list[str] = []
+    current = ""
+    for seg in segments:
+        if not current:
+            current = seg
+        elif len(current) + 1 + len(seg) <= max_chars:
+            current = f"{current} {seg}"
+        else:
+            chunks.append(current)
+            current = seg
     if current:
         chunks.append(current)
-
     return chunks
 
 
-def concatenate_wav_bytes(wav_parts: List[bytes]) -> bytes:
-    """Concatenate multiple PCM WAV byte strings into a single WAV file."""
-    if len(wav_parts) == 1:
-        return wav_parts[0]
-
-    output = io.BytesIO()
-    params = None
-    with wave.open(output, "wb") as out_wav:
-        for part in wav_parts:
-            with wave.open(io.BytesIO(part), "rb") as in_wav:
-                if params is None:
-                    params = in_wav.getparams()
-                    out_wav.setparams(params)
-                out_wav.writeframes(in_wav.readframes(in_wav.getnframes()))
-    return output.getvalue()
+# ---------------------------------------------------------------------------
+# Audio Extraction, Conversion & Stitching
+# ---------------------------------------------------------------------------
 
 
-def convert_wav_to_mp3(wav_bytes: bytes) -> bytes | None:
-    """Convert WAV bytes to MP3 using ffmpeg if installed on the system."""
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
-        return None
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        wav_path = os.path.join(tmpdir, "input.wav")
-        mp3_path = os.path.join(tmpdir, "output.mp3")
-        with open(wav_path, "wb") as f:
-            f.write(wav_bytes)
-
-        result = subprocess.run(
-            [
-                ffmpeg_path,
-                "-y",
-                "-i",
-                wav_path,
-                "-codec:a",
-                "libmp3lame",
-                "-qscale:a",
-                "2",
-                mp3_path,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0 or not os.path.exists(mp3_path):
-            return None
-
-        with open(mp3_path, "rb") as f:
-            return f.read()
+def _response_to_bytes(response: object) -> bytes:
+    """Extract raw audio bytes from a Groq speech SDK response object."""
+    if hasattr(response, "read") and callable(response.read):
+        data = response.read()
+        if isinstance(data, bytes):
+            return data
+    if hasattr(response, "content") and isinstance(response.content, bytes):
+        return response.content
+    raise RuntimeError("Unexpected audio response object returned by Groq SDK.")
 
 
-def synthesize_with_groq(
+def _audio_bytes_to_segment(audio_bytes: bytes, fmt: str) -> AudioSegment:
+    """Load encoded audio bytes into a pydub AudioSegment."""
+    return AudioSegment.from_file(io.BytesIO(audio_bytes), format=fmt)
+
+
+def stitch_segments_to_mp3(segments: Iterable[AudioSegment], bitrate: str = "192k") -> bytes:
+    """Concatenate AudioSegment chunks with brief silence gaps and export as MP3."""
+    segment_list = list(segments)
+    if not segment_list:
+        raise ValueError("No audio segments available to stitch.")
+
+    pause = AudioSegment.silent(duration=250)
+    combined = segment_list[0]
+    for seg in segment_list[1:]:
+        combined = combined + pause + seg
+
+    out_buf = io.BytesIO()
+    combined.export(out_buf, format="mp3", bitrate=bitrate)
+    return out_buf.getvalue()
+
+
+def _groq_chunk_to_segment(
     client: Groq,
-    text: str,
-    model_id: str,
+    model: str,
     voice: str,
-) -> tuple[bytes, int]:
-    """Synthesize text via Groq Orpheus TTS (auto-chunked) and return WAV bytes."""
-    chunks = split_text_for_groq(text, MAX_GROQ_CHARS)
-    if not chunks:
-        raise ValueError("No valid text to synthesize.")
-
-    wav_parts: List[bytes] = []
-    progress = st.progress(0, text=f"Synthesizing {len(chunks)} chunk(s) with Groq Orpheus...")
-
-    for idx, chunk in enumerate(chunks, start=1):
-        progress.progress(
-            (idx - 1) / len(chunks),
-            text=f"Generating audio chunk {idx} of {len(chunks)}...",
+    chunk: str,
+    allow_wav_fallback: bool,
+) -> AudioSegment:
+    """Synthesize a single chunk via Groq API, preferring MP3 with WAV->MP3 fallback."""
+    try:
+        resp = client.audio.speech.create(
+            model=model,
+            voice=voice,
+            input=chunk,
+            response_format="mp3",
         )
-        response = client.audio.speech.create(
-            model=model_id,
+        return _audio_bytes_to_segment(_response_to_bytes(resp), fmt="mp3")
+    except Exception as mp3_err:
+        if not allow_wav_fallback:
+            raise mp3_err
+        resp = client.audio.speech.create(
+            model=model,
             voice=voice,
             input=chunk,
             response_format="wav",
         )
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            response.write_to_file(tmp_path)
-            with open(tmp_path, "rb") as f:
-                wav_parts.append(f.read())
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-
-    progress.progress(1.0, text="Combining audio chunks...")
-    combined_wav = concatenate_wav_bytes(wav_parts)
-    progress.empty()
-    return combined_wav, len(chunks)
+        return _audio_bytes_to_segment(_response_to_bytes(resp), fmt="wav")
 
 
-def synthesize_with_gtts(text: str, lang: str = "en", tld: str = "com.pk") -> bytes:
-    """Synthesize text directly to MP3 using gTTS."""
-    from gtts import gTTS
+def _gtts_chunk_to_segment(chunk: str, lang: str = "en") -> AudioSegment:
+    """Synthesize a single chunk via gTTS and return a pydub AudioSegment."""
+    buf = io.BytesIO()
+    tts = gTTS(text=chunk, lang=lang)
+    tts.write_to_fp(buf)
+    buf.seek(0)
+    return AudioSegment.from_file(buf, format="mp3")
 
-    fp = io.BytesIO()
-    tts = gTTS(text=text, lang=lang, tld=tld)
-    tts.write_to_fp(fp)
-    fp.seek(0)
-    return fp.read()
+
+def synthesize_transcript_to_mp3(
+    transcript: str,
+    model: str,
+    voice: str,
+    max_chars: int,
+    api_key: str | None,
+    allow_wav_fallback: bool = True,
+    use_gtts_fallback: bool = False,
+    gtts_lang: str = "en",
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> SynthesisResult:
+    """Generate a single stitched MP3 from transcript text using Groq TTS (with optional gTTS)."""
+    chunks = chunk_transcript(transcript, max_chars=max_chars)
+    if not chunks:
+        raise ValueError("Transcript is empty after normalization.")
+
+    if not ffmpeg_available():
+        raise RuntimeError(
+            "ffmpeg was not found on your system PATH. Install ffmpeg so pydub can stitch and export MP3 audio."
+        )
+
+    segments: list[AudioSegment] = []
+    provider_used = f"Groq ({model})"
+
+    if use_gtts_fallback or not api_key:
+        if not api_key and not use_gtts_fallback:
+            raise RuntimeError("GROQ_API_KEY is missing. Add it to .streamlit/secrets.toml or environment variables.")
+        provider_used = f"gTTS ({gtts_lang})"
+        for idx, chunk in enumerate(chunks, start=1):
+            if progress_callback:
+                progress_callback(idx - 1, len(chunks), f"Synthesizing chunk {idx}/{len(chunks)} via gTTS...")
+            segments.append(_gtts_chunk_to_segment(chunk, lang=gtts_lang))
+    else:
+        client = Groq(api_key=api_key)
+        for idx, chunk in enumerate(chunks, start=1):
+            if progress_callback:
+                progress_callback(idx - 1, len(chunks), f"Synthesizing chunk {idx}/{len(chunks)} via Groq...")
+            try:
+                seg = _groq_chunk_to_segment(
+                    client=client,
+                    model=model,
+                    voice=voice,
+                    chunk=chunk,
+                    allow_wav_fallback=allow_wav_fallback,
+                )
+                segments.append(seg)
+            except Exception as groq_err:
+                err_msg = str(groq_err).lower()
+                if "429" in err_msg or "rate limit" in err_msg:
+                    raise RuntimeError(f"Groq rate limit reached on chunk {idx}/{len(chunks)}: {groq_err}") from groq_err
+                if use_gtts_fallback:
+                    provider_used = f"gTTS fallback ({gtts_lang})"
+                    segments.append(_gtts_chunk_to_segment(chunk, lang=gtts_lang))
+                else:
+                    raise RuntimeError(f"Groq TTS failed on chunk {idx}/{len(chunks)}: {groq_err}") from groq_err
+
+    if progress_callback:
+        progress_callback(len(chunks), len(chunks), "Stitching audio chunks into MP3...")
+
+    mp3_bytes = stitch_segments_to_mp3(segments)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_voice = re.sub(r"[^a-zA-Z0-9_-]+", "_", voice)
+    filename = f"voiceover_{safe_voice}_{timestamp}.mp3"
+
+    return SynthesisResult(
+        mp3_bytes=mp3_bytes,
+        chunks_processed=len(chunks),
+        provider_used=provider_used,
+        filename=filename,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Main Streamlit UI
+# Streamlit UI
 # ---------------------------------------------------------------------------
+
+
+def init_session_state() -> None:
+    """Initialize required Streamlit session state keys."""
+    st.session_state.setdefault("transcript", "")
+    st.session_state.setdefault("last_uploaded_signature", None)
+    st.session_state.setdefault("audio_bytes", None)
+    st.session_state.setdefault("audio_filename", "voiceover.mp3")
+    st.session_state.setdefault("audio_meta", None)
+
+
+def clear_workspace() -> None:
+    """Reset transcript, upload signature, and generated audio state."""
+    st.session_state.transcript = ""
+    st.session_state.last_uploaded_signature = None
+    st.session_state.audio_bytes = None
+    st.session_state.audio_filename = "voiceover.mp3"
+    st.session_state.audio_meta = None
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="Text to MP3 Studio (Groq + gTTS)",
+        page_title="Groq Text-to-MP3 Voice Generator",
         page_icon="🎙️",
         layout="wide",
     )
+    init_session_state()
 
-    if "audio_bytes" not in st.session_state:
-        st.session_state.audio_bytes = None
-    if "audio_mime" not in st.session_state:
-        st.session_state.audio_mime = "audio/mpeg"
-    if "audio_ext" not in st.session_state:
-        st.session_state.audio_ext = "mp3"
-    if "source_text" not in st.session_state:
-        st.session_state.source_text = ""
+    api_key = get_groq_api_key()
 
+    # Sidebar Controls
     with st.sidebar:
-        st.header("⚙️ TTS Settings")
-        engine = st.radio(
-            "Synthesis Engine",
-            options=["Groq Orpheus TTS", "gTTS (Direct MP3)"],
-            index=0,
-            help="Groq Orpheus generates high-quality expressive speech (200-char chunks). gTTS generates direct MP3 without ffmpeg.",
+        st.header("Voice & API Settings")
+
+        model_options = list(MODEL_VOICES.keys())
+        selected_model_preset = st.selectbox("TTS Model", options=model_options, index=0)
+        custom_model = st.text_input(
+            "Custom Model Override (optional)",
+            value="",
+            placeholder="Leave blank to use selected model",
+        ).strip()
+        active_model = custom_model or selected_model_preset
+
+        available_voices = MODEL_VOICES.get(active_model, ["troy", "diana", "hannah"])
+        selected_voice = st.selectbox("Voice", options=available_voices, index=0)
+
+        max_chars = st.slider(
+            "Max Chars per Chunk",
+            min_value=80,
+            max_value=2000,
+            value=DEFAULT_CHUNK_LIMIT,
+            step=20,
+            help="Chunks split cleanly at sentence/newline boundaries before synthesis.",
         )
 
-        if engine == "Groq Orpheus TTS":
-            model_label = st.selectbox("Model", list(GROQ_TTS_MODELS.keys()))
-            model_cfg = GROQ_TTS_MODELS[model_label]
-            voice = st.selectbox("Voice", model_cfg["voices"], index=0)
-            st.caption(
-                "Tip: With `orpheus-v1-english`, you can include bracketed vocal cues "
-                "like `[cheerful]`, `[whisper]`, or `[professionally]`."
-            )
-            if shutil.which("ffmpeg"):
-                st.success("`ffmpeg` detected — output will be converted to **MP3**.")
-            else:
-                st.info(
-                    "`ffmpeg` not found — Groq audio will download as **WAV** "
-                    "(or install `ffmpeg` for automatic MP3 conversion)."
-                )
+        allow_wav_fallback = st.checkbox(
+            "Fallback WAV → MP3 if MP3 rejected",
+            value=True,
+        )
 
-            st.divider()
-            if get_groq_api_key():
-                st.success("`GROQ_API_KEY` detected.")
-            else:
-                st.error("`GROQ_API_KEY` missing.")
-        else:
-            gtts_accent = st.selectbox(
-                "Accent / TLD",
-                options=["com.pk (Pakistan English)", "com (US English)", "co.uk (UK English)"],
-                index=0,
-            )
-            tld = gtts_accent.split(" ")[0]
+        st.divider()
+        st.subheader("Fallback Provider")
+        use_gtts_fallback = st.checkbox(
+            "Use gTTS fallback (if Groq TTS unavailable)",
+            value=False,
+        )
+        gtts_lang = st.text_input("gTTS Language Code", value="en", disabled=not use_gtts_fallback).strip() or "en"
 
-    st.title("🎙️ Text to MP3 Studio")
-    st.caption(
-        "Paste text or upload a `.txt` / `.md` file, generate speech with Groq Orpheus "
-        "or gTTS, preview it in the browser, and download the audio file."
+        st.divider()
+        if st.button("Clear Workspace", use_container_width=True, type="secondary"):
+            clear_workspace()
+            st.rerun()
+
+    # Main Workspace
+    st.title("🎙️ Text-to-MP3 Voice Generator")
+    st.caption("Upload a transcript or subtitle file, edit your script, and generate a stitched MP3 via Groq.")
+
+    if not api_key and not use_gtts_fallback:
+        st.error(
+            "Missing `GROQ_API_KEY`. Add it to `.streamlit/secrets.toml` or your environment variables, "
+            "or enable the **gTTS fallback** toggle in the sidebar."
+        )
+
+    uploaded_file = st.file_uploader(
+        "Upload transcript (.txt, .md, .vtt, .srt)",
+        type=SUPPORTED_UPLOAD_TYPES,
     )
 
-    tab_paste, tab_upload = st.tabs(["✍️ Paste Text", "📄 Upload Text File"])
+    if uploaded_file is not None:
+        raw_bytes = uploaded_file.getvalue()
+        signature = f"{uploaded_file.name}:{len(raw_bytes)}"
+        if signature != st.session_state.last_uploaded_signature:
+            try:
+                cleaned = load_transcript_from_upload(uploaded_file.name, raw_bytes)
+                st.session_state.transcript = cleaned
+                st.session_state.last_uploaded_signature = signature
+                if uploaded_file.name.lower().endswith((".vtt", ".srt")):
+                    st.info("Subtitle timestamps, cue IDs, and formatting tags were automatically cleaned.")
+            except ValueError as exc:
+                st.error(str(exc))
 
-    with tab_paste:
-        pasted = st.text_area(
-            "Enter text to convert to speech",
-            value=st.session_state.source_text,
-            height=220,
-            placeholder="[professionally] Good morning team. Today we are reviewing the electrical maintenance schedule for Line 1...",
-        )
-        if pasted != st.session_state.source_text:
-            st.session_state.source_text = pasted
+    transcript_value = st.text_area(
+        "Transcript (editable)",
+        value=st.session_state.transcript,
+        height=260,
+        placeholder="Paste your script or transcript here...",
+    )
+    st.session_state.transcript = transcript_value
 
-    with tab_upload:
-        uploaded = st.file_uploader("Upload a .txt or .md file", type=["txt", "md"])
-        if uploaded is not None:
-            if st.button("Load File Text", type="secondary"):
-                try:
-                    st.session_state.source_text = uploaded.read().decode("utf-8", errors="replace").strip()
-                    st.success(f"Loaded `{uploaded.name}` ({len(st.session_state.source_text):,} characters).")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Failed to read file: {exc}")
+    # Metrics Row
+    char_count = len(st.session_state.transcript.strip())
+    estimated_chunks = len(chunk_transcript(st.session_state.transcript, max_chars=max_chars)) if char_count else 0
 
-    char_count = len(st.session_state.source_text.strip())
-    est_chunks = len(split_text_for_groq(st.session_state.source_text)) if char_count else 0
-    st.caption(f"Characters: {char_count:,} | Groq Orpheus chunks: {est_chunks}")
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Characters", f"{char_count:,}")
+    col2.metric("Estimated Chunks", f"{estimated_chunks:,}")
+    col3.metric("ffmpeg Ready", "Yes" if ffmpeg_available() else "Missing")
 
-    output_name = st.text_input("Output filename (without extension)", value="meeting_audio").strip() or "meeting_audio"
-
+    # Generate Button & Progress
     generate_clicked = st.button(
-        "🔊 Generate Audio",
+        "Generate MP3",
         type="primary",
-        use_container_width=True,
         disabled=(char_count == 0),
     )
 
     if generate_clicked:
+        progress_bar = st.progress(0.0, text="Preparing synthesis...")
         try:
-            if engine == "Groq Orpheus TTS":
-                client = get_groq_client()
-                if client:
-                    with st.spinner("Synthesizing audio with Groq Orpheus..."):
-                        wav_bytes, n_chunks = synthesize_with_groq(
-                            client=client,
-                            text=st.session_state.source_text,
-                            model_id=model_cfg["model_id"],
-                            voice=voice,
-                        )
-                    mp3_bytes = convert_wav_to_mp3(wav_bytes)
-                    if mp3_bytes is not None:
-                        st.session_state.audio_bytes = mp3_bytes
-                        st.session_state.audio_mime = "audio/mpeg"
-                        st.session_state.audio_ext = "mp3"
-                        st.success(f"Generated MP3 successfully ({n_chunks} chunk(s) synthesized).")
-                    else:
-                        st.session_state.audio_bytes = wav_bytes
-                        st.session_state.audio_mime = "audio/wav"
-                        st.session_state.audio_ext = "wav"
-                        st.warning(
-                            f"Generated WAV successfully ({n_chunks} chunk(s) synthesized). "
-                            "Install `ffmpeg` or switch to the `gTTS` engine for direct `.mp3` export."
-                        )
-            else:
-                with st.spinner("Generating MP3 with gTTS..."):
-                    mp3_bytes = synthesize_with_gtts(
-                        text=st.session_state.source_text,
-                        lang="en",
-                        tld=tld,
-                    )
-                st.session_state.audio_bytes = mp3_bytes
-                st.session_state.audio_mime = "audio/mpeg"
-                st.session_state.audio_ext = "mp3"
-                st.success("Generated MP3 successfully!")
+            def on_progress(done: int, total: int, message: str) -> None:
+                ratio = min(max(done / max(total, 1), 0.0), 1.0)
+                progress_bar.progress(ratio, text=message)
+
+            with st.spinner("Generating voiceover..."):
+                result = synthesize_transcript_to_mp3(
+                    transcript=st.session_state.transcript,
+                    model=active_model,
+                    voice=selected_voice,
+                    max_chars=max_chars,
+                    api_key=api_key,
+                    allow_wav_fallback=allow_wav_fallback,
+                    use_gtts_fallback=use_gtts_fallback,
+                    gtts_lang=gtts_lang,
+                    progress_callback=on_progress,
+                )
+
+            progress_bar.progress(1.0, text="Complete.")
+            st.session_state.audio_bytes = result.mp3_bytes
+            st.session_state.audio_filename = result.filename
+            st.session_state.audio_meta = (
+                f"Generated {result.chunks_processed} chunk(s) using **{result.provider_used}**."
+            )
         except Exception as exc:
+            progress_bar.empty()
             st.error(f"Audio generation failed: {exc}")
 
-    if st.session_state.audio_bytes is not None:
+    # Output Player & Download
+    if st.session_state.audio_bytes:
         st.divider()
-        st.subheader("Preview & Download")
-        st.audio(st.session_state.audio_bytes, format=st.session_state.audio_mime)
-        ext = st.session_state.audio_ext
+        st.subheader("Preview & Export")
+        if st.session_state.audio_meta:
+            st.success(st.session_state.audio_meta)
+        st.audio(st.session_state.audio_bytes, format="audio/mp3")
         st.download_button(
-            label=f"⬇️ Download {ext.upper()} ({output_name}.{ext})",
+            label="Download MP3 (.mp3)",
             data=st.session_state.audio_bytes,
-            file_name=f"{output_name}.{ext}",
-            mime=st.session_state.audio_mime,
-            use_container_width=True,
+            file_name=st.session_state.audio_filename,
+            mime="audio/mpeg",
         )
 
 
